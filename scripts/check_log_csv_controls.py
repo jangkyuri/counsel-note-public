@@ -327,14 +327,14 @@ def main() -> None:
 
     at = AppTest.from_function(render_fixture, args=(args.app_root, "completed")).run(timeout=30)
     assert not at.exception
-    assert any(button.label == "Docs 저장 다시 확인" for button in at.button), (
-        "A completed CSV cannot be rechecked when the user reports missing Docs content"
-    )
+    assert not any(button.label == "Docs 저장 다시 확인" for button in at.button)
+    assert any(item.value == "확인 필요 0건" for item in at.caption)
+    assert any(button.label == "완료 기록 직접 재조회" for button in at.button)
     for outcome in ("found", "missing", "unknown", "persistence_error"):
         at = AppTest.from_function(
             render_fixture, args=(args.app_root, "completed", False, outcome),
         ).run(timeout=30)
-        next(button for button in at.button if button.label == "Docs 저장 다시 확인").click().run(timeout=30)
+        next(button for button in at.button if button.label == "완료 기록 직접 재조회").click().run(timeout=30)
         assert not at.exception, [exc.message for exc in at.exception]
         assert at.session_state["log_controls_verify_calls"] == 1
         if outcome == "persistence_error":

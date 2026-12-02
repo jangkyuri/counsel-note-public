@@ -131,6 +131,45 @@ function clg8514Header_(row) {
   return old >= 0 && values.length > 1 ? Math.min(old + 1, values.length - 1) : null;
 }
 
+// Only the row's own structured heading is evidence, never prose or a neighbouring row.
+function clg8514RowIdentity_(date, label, notes, student) {
+  const lines = notes.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const headings = lines.filter(line => /^\s*\[\d{4}-\d{2}-\d{2}\]/.test(line));
+  const subjects = Array.from(label.matchAll(/^[ \t]*과목[ \t]*[:：][ \t]*([^\r\n]*)\r?$/gm),
+    entry => clg8514Subject_(entry[1]));
+  if (subjects.length > 1 || (subjects.length && !subjects[0])) return null;
+  let year = Number(date[1]) || 0;
+  let subject = subjects[0] || "";
+  if ((!subject || !year || headings.length) &&
+      !/^(?:일)?$/.test(label.trim().split(/\r?\n/, 1)[0].slice(date[0].length).trim())) return null;
+  if (headings.length) {
+    const title = lines[0].match(/^\[(20\d{2})-(\d{2})-(\d{2})\]\s*([^/]+?)\s*\/\s*([^/]+)$/);
+    if (headings.length !== 1 || !title || title[4].trim().normalize("NFC") !== student.trim().normalize("NFC") ||
+        (year && year !== Number(title[1])) || Number(date[2]) !== Number(title[2]) ||
+        Number(date[3]) !== Number(title[3])) return null;
+    const stated = clg8514Subject_(title[5]);
+    if (!stated || (subject && subject !== stated)) return null;
+    year = Number(title[1]);
+    subject = stated;
+  }
+  // Some exports label the curriculum on the opening progress field instead.
+  let start = headings.length;
+  if (/^출결\s*[:：]/.test(lines[start] || "")) start++;
+  const field = /^진도\s*[(（]([^()（）]+)[)）]\s*[:：]/;
+  const first = field.exec(lines[start] || "");
+  if (first) {
+    const course = clg8514Subject_(first[1]);
+    if (course && subject && course !== subject) return null;
+    if (course && !subject) {
+      const other = lines.slice(start + 1).map(line => field.exec(line))
+        .some(match => match && clg8514Subject_(match[1]) !== course);
+      if (other) return null;
+      subject = course;
+    }
+  }
+  return year ? {year, subject} : null;
+}
+
 function clg8514FindTarget_(doc, packet) {
   const tabs = doc.getTabs();
   if (tabs.length !== 1 || tabs[0].getChildTabs().length) return null;
@@ -165,11 +204,13 @@ function clg8514FindTarget_(doc, packet) {
     blank = null;
     const date = label.trim().match(/^(?:(20\d{2})\s*[-./\ub144]\s*)?(\d{1,2})\s*[-./\uc6d4]\s*(\d{1,2})(?!\d)/);
     if (!date || Number(date[2]) !== month || Number(date[3]) !== day) continue;
-    if (!date[1]) return null;
-    if (Number(date[1]) !== year) continue;
-    const subjects = Array.from(label.matchAll(/^\s*\uacfc\ubaa9\s*[:\uff1a]\s*(.+?)\s*$/gm), (entry) => clg8514Subject_(entry[1]));
-    if (subjects.length !== 1 || !subjects[0]) return null;
-    if (subjects[0] === packet.subject) matches.push(target);
+    const notes = noteCell.getText();
+    if (date[1] && Number(date[1]) !== year && !notes.trimStart().startsWith("[" + packet.counseling_date + "]")) continue;
+    const identity = clg8514RowIdentity_(date, label, notes, packet.student_name);
+    if (!identity) return null;
+    if (identity.year !== year) continue;
+    if (!identity.subject) return null;
+    if (identity.subject === packet.subject) matches.push(target);
   }
   return matches.length === 1 ? matches[0] : matches.length === 0 ? blank : null;
 }

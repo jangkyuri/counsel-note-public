@@ -116,4 +116,47 @@ assert.equal(fresh.notes, "");
 assert.equal(request("append", {...scope, base_revision: fresh.revision, addition: "- QA-NEW"}).written, true);
 assert.equal(request("read", scope).notes, "- QA-NEW");
 assert.equal(notes.text, afterSecond.notes);
+
+// A legacy date cell can omit metadata already spelled out in its own row.
+const heading = "[2026-11-22] QA-SYNTHETIC / 공통수학2";
+label.text = "2026-11-22";
+notes.text = "출결: 출석\n진도(공통수학2 APEX): QA progress\n숙제: QA homework";
+assert.equal(request("read").notes, notes.text);
+for (const text of ["진도(교재): QA", "상담 참고사항:\n진도(공수2): QA", "진도(공수2 / 기하): QA",
+                    "진도(공수2): QA\n진도(기하): QA"]) {
+  notes.text = text;
+  assert.equal(request("read").code, "review");
+}
+label.text = "11/22";
+notes.text = heading + "\n" + existing;
+const legacy = request("read");
+assert.equal(legacy.notes, notes.text);
+const addition = "QA-LEGACY";
+const savedBefore = saved;
+for (const expectedWrite of [true, false]) {
+  const current = request("read");
+  assert.equal(request("append", {base_revision: current.revision, addition}).written, expectedWrite);
+  assert.equal(request("read").notes, heading + "\n" + existing + "\n" + addition);
+}
+assert.equal(saved, savedBefore + 1);
+assert.equal(label.text, "11/22");
+for (const [dateLabel, detail] of [
+  ["11/22", existing], ["11/22", heading.replace("QA-SYNTHETIC", "QA-OTHER")],
+  ["11/22", heading.replace("11-22", "11-21")], [rowDate, heading.replace("공통수학2", "기하")],
+  [rowDate, heading.replace("2026", "2025")], ["11/22", existing + "\n" + heading],
+  [rowDate.replace("2026", "2025"), heading],
+  ["11/22", heading + "\n" + heading.replace("공통수학2", "대수")],
+  ["11/22\n과목: 미분류", heading], ["11/22", heading.replace("공통수학2", "공수2 / 기하")],
+  ["11/22 ~ 11/28", heading], ["11/22\n과목:", heading],
+]) {
+  label.text = dateLabel;
+  notes.text = detail;
+  assert.equal(request("read").code, "review");
+  assert.equal(request("append", {base_revision: legacy.revision, addition}).code, "review");
+}
+label.text = "11/22";
+notes.text = heading;
+table.push(row([cell(rowDate), cell(existing)]));
+assert.equal(request("read").code, "review");
+assert.equal(saved, savedBefore + 1);
 process.stdout.write("8514 append-only checks passed\n");
