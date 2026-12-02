@@ -1,0 +1,314 @@
+diff --git a/app.py b/app.py
+index 8c0288a..d0d0af6 100644
+--- a/app.py
++++ b/app.py
+@@ -9511,7 +9511,8 @@ def save_audio_batch_job_to_both(state: AudioBatchState, job: AudioBatchJob) ->
+     }
+     saved = update_audio_batch_job(
+         state, job_id, status="completed" if admin_ok and docs_ok else "needs_review",
+-        detail=f"ADMIN {status_label[result.admin]} · Docs {status_label[result.docs]}",
++        detail=f"ADMIN {status_label[result.admin]} · Docs {status_label[result.docs]}"
++               + (f" ({result.reason})" if result.reason else ""),
+         transcript_path=job["transcript_path"], summary=job["summary"], updated_at=audio_batch_now_iso(),
+     )
+     item = next(row for row in saved["jobs"] if row["job_id"] == job_id)
+diff --git a/counsel_modules/dual_save_runtime.py b/counsel_modules/dual_save_runtime.py
+index 5940c9f..1526065 100644
+--- a/counsel_modules/dual_save_runtime.py
++++ b/counsel_modules/dual_save_runtime.py
+@@ -1,10 +1,11 @@
+ from __future__ import annotations
+ 
++import csv
+ import os
+ import re
+ import socket
+ from collections.abc import Callable
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from datetime import UTC, date, datetime
+ from pathlib import Path
+ from typing import Protocol
+@@ -61,6 +62,35 @@ def select_doc_id(name: str, candidates: list[tuple[str, str]]) -> str:
+     return doc_id
+ 
+ 
++def configured_docs_map(fallback: list[tuple[str, str]]) -> list[tuple[str, str]]:
++    """Use the protected map if explicitly configured; never fall back on read failure."""
++    value = os.environ.get("CONNECT_LOG_8514_DOCS_MAP_FILE", "").strip()
++    if not value:
++        return fallback
++    path = Path(value)
++    if not path.is_absolute():
++        raise ValueError("map_path")
++    with path.open(encoding="utf-8-sig", newline="") as fp:
++        reader = csv.DictReader(fp, strict=True)
++        fields = reader.fieldnames or []
++        if "student_name" not in fields or not {"doc_id", "doc_url"}.intersection(fields) or len(fields) != len(set(fields)):
++            raise ValueError("map_header")
++        candidates = []
++        for row in reader:
++            name = (row.get("student_name") or "").strip()
++            doc = (row.get("doc_id") or "").strip()
++            url = (row.get("doc_url") or "").strip()
++            if not name or None in row:
++                raise ValueError("map_row")
++            if url:
++                link = re.fullmatch(r"https://docs\.google\.com/document/(?:u/\d+/)?d/([\w-]+)(?:[/?#].*)?", url, re.ASCII)
++                if not link or (doc and link[1] != doc):
++                    raise ValueError("map_link")
++                doc = link[1]
++            candidates.append((name, doc))
++    return candidates
++
++
+ @dataclass(frozen=True, slots=True)
+ class AdminNotes:
+     client: JsonClient
+@@ -122,6 +152,7 @@ class SaveResult:
+     sid: str = ""
+     doc_id: str = ""
+     subject: str = ""
++    reason: str = ""
+ 
+ 
+ def process_lesson(
+@@ -129,16 +160,22 @@ def process_lesson(
+     docs_map: list[tuple[str, str]], previous: SaveResult,
+     on_target: Callable[[Lesson, str], None] | None = None,
+     docs_factory: Callable[[JsonClient, Lesson, str], Notes] = DocsNotes,
++    *,
++    require_docs_ready: bool = False,
+ ) -> SaveResult:
++    reason = "당일 출석·수업·과목을 하나로 확인하지 못함"
+     try:
+         lesson = select_lesson(name, day, load_lessons(admin_client, day))
+         if lesson is None:
+             raise SaveReview()
++        reason = "학생 문서 연결표에 유일한 대상이 없음"
+         doc = select_doc_id(lesson.name, docs_map)
++        reason = "이 녹음의 이전 저장 대상과 현재 대상이 다름"
+         if previous.sid and (previous.sid, previous.doc_id, previous.subject) != (lesson.sid, doc, lesson.subject):
+-            raise SaveReview()
++            return SaveResult(Outcome.REVIEW, Outcome.REVIEW, previous.sid, previous.doc_id, previous.subject, reason)
+     except SaveReview:
+-        return SaveResult(Outcome.REVIEW, Outcome.REVIEW, previous.sid, previous.doc_id, previous.subject)
++        return replace(previous, admin=previous.admin if previous.admin.verified else Outcome.REVIEW,
++                       docs=previous.docs if previous.docs.verified else Outcome.REVIEW, reason=reason)
+     except SaveUnavailable:
+         return previous
+     docs = docs_factory(docs_client, lesson, doc)
+@@ -146,10 +183,14 @@ def process_lesson(
+         try:
+             docs.read()
+         except TitleMismatch:
+-            return SaveResult(Outcome.REVIEW, Outcome.REVIEW, lesson.sid, doc, lesson.subject)
+-        except (SaveReview, SaveUnavailable):
+-            # ADMIN has an independently confirmed lesson; Docs does its own read before writing.
+-            pass
++            return replace(previous, admin=previous.admin if previous.admin.verified else Outcome.REVIEW,
++                           docs=Outcome.REVIEW, reason="연결한 문서 제목과 학생명이 일치하지 않음")
++        except SaveReview:
++            if require_docs_ready:
++                return replace(previous, docs=Outcome.REVIEW, reason="Docs 상담표의 날짜·과목·기존 행 확인 필요: 새 쓰기 없음")
++        except SaveUnavailable:
++            if require_docs_ready:
++                return replace(previous, reason="Docs 사전 읽기 불가: 새 쓰기 없음")
+     if on_target:
+         on_target(lesson, doc)
+     admin_status = previous.admin if previous.admin.verified else save_missing(AdminNotes(admin_client, lesson), summary)
+@@ -175,6 +216,10 @@ def save_on_server(
+     """Use a private ADMIN origin and the server's explicitly approved Google credential."""
+     if not enabled():
+         return previous
++    try:
++        docs_map = configured_docs_map(docs_map)
++    except (OSError, ValueError, csv.Error):
++        return replace(previous, reason="8514 전용 문서 연결표를 읽거나 검증할 수 없음")
+     script_url = os.environ.get("CONNECT_LOG_DUAL_SAVE_APPS_SCRIPT_URL", "").strip()
+     secret_file = os.environ.get("CONNECT_LOG_DUAL_SAVE_APPS_SCRIPT_SECRET_FILE", "").strip()
+     docs_factory: Callable[[JsonClient, Lesson, str], Notes] = DocsNotes
+@@ -238,7 +283,8 @@ def save_on_server(
+                 raise SaveUnavailable() from None
+ 
+         bridge = _Transport(request)
+-        return process_lesson(bridge, bridge, name, day, summary, docs_map, previous, on_target, docs_factory)
++        return process_lesson(bridge, bridge, name, day, summary, docs_map, previous, on_target, docs_factory,
++                              require_docs_ready=bool(script_url))
+ 
+ 
+ def _direct_docs_authorizer(
+diff --git a/scripts/check_google_apps_script_8514_append.js b/scripts/check_google_apps_script_8514_append.js
+index e93710b..2a21210 100644
+--- a/scripts/check_google_apps_script_8514_append.js
++++ b/scripts/check_google_apps_script_8514_append.js
+@@ -14,12 +14,14 @@ const notes = { text: existing, appends: 0, appendParagraph(text) {
+   this.text += (this.text ? "\n" : "") + text;
+   this.appends++;
+ }, getText() { return this.text; } };
+-const cell = (text) => ({ ...notes, text, appends: 0 });
++const cell = (text) => ({ ...notes, text, appends: 0, setText(s) { this.text = s; } });
+ const headers = [cell("\uc0c1\ub2f4\uc77c\uc790"), cell("\uc138\ubd80\ub0b4\uc6a9")];
+ const label = cell(rowDate);
+-const row = (cells) => ({ getNumCells: () => cells.length, getCell: (i) => cells[i] });
++const row = (cells) => ({ getNumCells: () => cells.length, getCell: (i) => cells[i],
++  copy: () => row(cells.map(c => cell(c.text))) });
+ const table = [row(headers), row([label, notes])];
+-const tableView = { getNumRows: () => table.length, getRow: (i) => table[i] };
++const tableView = { getNumRows: () => table.length, getRow: (i) => table[i],
++  appendTableRow(newRow) { table.push(newRow); return newRow; } };
+ const props = new Map([
+   ["CLG8514_APPEND_SECRET", secret], ["CLG8514_APPEND_ALLOWED_DOC_IDS", JSON.stringify([docId])],
+ ]);
+@@ -159,4 +161,27 @@ notes.text = heading;
+ table.push(row([cell(rowDate), cell(existing)]));
+ assert.equal(request("read").code, "review");
+ assert.equal(saved, savedBefore + 1);
++
++// A new class follows a full table. Preflight must not change the document.
++table.splice(1, table.length - 1, row([cell(rowDate), cell(existing)]));
++const nextDay = { counseling_date: "2026-11-25" };
++const full = request("read", nextDay);
++assert.equal(full.ok, true);
++assert.equal(full.notes, "");
++assert.equal(table.length, 2);
++table.push(row([cell("2026-11-23\n과목: 공수2"), cell("concurrent note")]));
++assert.equal(request("append", {...nextDay, base_revision: full.revision, addition: "QA-NEW"}).code, "conflict");
++for (const expected of [true, false]) {
++  const before = request("read", nextDay);
++  const after = request("append", {...nextDay, base_revision: before.revision, addition: "QA-NEW"});
++  assert.equal(after.written, expected);
++  assert.equal(request("read", nextDay).notes, "QA-NEW");
++  assert.equal(table.length, 4);
++}
++assert.equal(table[1].getCell(1).getText(), existing);
++assert.equal(table[2].getCell(1).getText(), "concurrent note");
++table.push(row([cell("11/26"), cell("ambiguous year")]));
++assert.equal(request("read", {counseling_date:"2026-11-26"}).code, "review");
++table.push(row([cell("other section"),cell("do not append here")]));
++assert.equal(request("read", {counseling_date:"2026-11-27"}).code, "review");
+ process.stdout.write("8514 append-only checks passed\n");
+diff --git a/scripts/google_apps_script_8514_append.js b/scripts/google_apps_script_8514_append.js
+index 57dbbc9..8e643a8 100644
+--- a/scripts/google_apps_script_8514_append.js
++++ b/scripts/google_apps_script_8514_append.js
+@@ -19,10 +19,11 @@ function clg8514AppendRequest_(envelope) {
+       }
+       const target = clg8514FindTarget_(doc, packet);
+       if (!target) return clg8514Failure_("review");
+-      const notes = target.noteCell.getText();
++      const notes = target.template ? "" : target.noteCell.getText();
+       const revision = clg8514Hex_(Utilities.computeDigest(
+         Utilities.DigestAlgorithm.SHA_256,
+-        JSON.stringify([packet.doc_id, packet.counseling_date, packet.subject, target.row, target.label, notes]),
++        JSON.stringify([packet.doc_id, packet.counseling_date, packet.subject, target.row, target.label, notes]
++          .concat(target.template ? ["new-row", target.detail, target.template.getNumCells()] : [])),
+         Utilities.Charset.UTF_8
+       ));
+       if (packet.operation === "read") {
+@@ -33,11 +34,20 @@ function clg8514AppendRequest_(envelope) {
+       if (!addition.length) {
+         return jsonOutput_({ok: true, protocol: "clg8514-v1", written: false});
+       }
+-      if (!target.label) {
+-        target.dateCell.appendParagraph(packet.counseling_date);
+-        target.dateCell.appendParagraph("\uacfc\ubaa9: " + packet.subject);
++      if (target.template) {
++        // Build the complete new row off-document. Never clear an attached cell.
++        const fresh = target.template.copy();
++        for (let i = 0; i < fresh.getNumCells(); i++) fresh.getCell(i).setText("");
++        fresh.getCell(0).setText(packet.counseling_date + "\n과목: " + packet.subject);
++        fresh.getCell(target.detail).setText(addition.join("\n"));
++        target.table.appendTableRow(fresh);
++      } else {
++        if (!target.label) {
++          target.dateCell.appendParagraph(packet.counseling_date);
++          target.dateCell.appendParagraph("\uacfc\ubaa9: " + packet.subject);
++        }
++        addition.forEach((line) => target.noteCell.appendParagraph(line));
+       }
+-      addition.forEach((line) => target.noteCell.appendParagraph(line));
+       doc.saveAndClose();
+       return jsonOutput_({ok: true, protocol: "clg8514-v1", written: true});
+     } finally {
+@@ -212,7 +222,16 @@ function clg8514FindTarget_(doc, packet) {
+     if (!identity.subject) return null;
+     if (identity.subject === packet.subject) matches.push(target);
+   }
+-  return matches.length === 1 ? matches[0] : matches.length === 0 ? blank : null;
++  if (matches.length) return matches.length === 1 ? matches[0] : null;
++  if (blank) return blank;
++  // Extend a known consultation table only after a dated record, not a footer.
++  const last = table.getNumRows() - 1;
++  if (last <= index) return null;
++  const template = table.getRow(last);
++  if (template.getNumCells() <= detail || template.getNumCells() !== table.getRow(index).getNumCells()) return null;
++  const label = template.getCell(0).getText().trim();
++  if (!/^20\d{2}-\d{2}-\d{2}(?:\s*\n과목\s*[:：]\s*[^\n]+)?$/.test(label)) return null;
++  return {table, template, detail, row: last + 1, label};
+ }
+ 
+ function clg8514MissingLines_(existing, incoming) {
+diff --git a/tests/test_dual_save_runtime.py b/tests/test_dual_save_runtime.py
+index 315dc46..a1a7fdc 100644
+--- a/tests/test_dual_save_runtime.py
++++ b/tests/test_dual_save_runtime.py
+@@ -1,12 +1,13 @@
+ from __future__ import annotations
+ 
+ from datetime import date
++from pathlib import Path
+ 
+ import pytest
+ 
+ from counsel_modules.dual_save import Outcome, SaveReview, SaveUnavailable
+ from counsel_modules.dual_save_docs import Json, JsonMap, document_snapshot
+-from counsel_modules.dual_save_runtime import SaveResult, process_lesson
++from counsel_modules.dual_save_runtime import SaveResult, configured_docs_map, process_lesson, select_doc_id
+ 
+ DAY = date(2026, 11, 22)
+ DOC = "qa-synthetic-doc-00001"
+@@ -99,6 +100,43 @@ def test_same_record_twice_preserves_both_destinations() -> None:
+     assert services.admin == services.docs == "QA-KEEP\n- Already present\n\n- QA-ADD"
+ 
+ 
++def test_protected_map_requires_a_valid_unique_binding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    path = tmp_path / "map.csv"
++    monkeypatch.setenv("CONNECT_LOG_8514_DOCS_MAP_FILE", str(path))
++    with pytest.raises(FileNotFoundError):
++        configured_docs_map([(NAME, DOC)])
++    path.write_text(f"student_name,doc_id,doc_url\n{NAME},{DOC},https://docs.google.com/document/u/0/d/{DOC}/edit\n", encoding="utf-8-sig")
++    assert select_doc_id(NAME, configured_docs_map([])) == DOC
++    with path.open("a", encoding="utf-8") as f:
++        f.write(f"another student,{DOC},\n")
++    with pytest.raises(SaveReview):
++        select_doc_id(NAME, configured_docs_map([]))
++    path.write_text(f"student_name,doc_id,doc_url\n{NAME},different-doc-00001,https://docs.google.com/document/d/{DOC}/edit\n", encoding="utf-8")
++    with pytest.raises(ValueError):
++        configured_docs_map([(NAME, DOC)])
++
++
++def test_guarded_save_dispatches_to_both_or_neither() -> None:
++    s = FakeServices()
++    def run(docs_map):
++        return process_lesson(s, s, NAME, DAY, "- Already present\n- QA-ADD", docs_map, PENDING, require_docs_ready=True)
++    missing = run([])
++    assert missing.admin is missing.docs is Outcome.REVIEW and "연결표" in missing.reason
++    s.docs_offline = True
++    assert "사전 읽기" in run([(NAME, DOC)]).reason
++    assert s.admin_writes == s.docs_writes == 0
++    s.docs_offline = False
++    s.label = "11/22"
++    assert "기존 행" in run([(NAME, DOC)]).reason
++    assert s.admin_writes == s.docs_writes == 0
++    s.label = DAY.isoformat() + "\n과목: 공수2"
++    for expected in (Outcome.SAVED, Outcome.EXISTING):
++        result = run([(NAME, DOC)])
++        assert result.admin is result.docs is expected
++        assert s.admin == s.docs == "QA-KEEP\n- Already present\n\n- QA-ADD"
++        assert s.admin_writes == s.docs_writes == 1
++
++
+ def test_retry_skips_admin_when_docs_was_offline() -> None:
+     services = FakeServices()
+     services.docs_offline = True
