@@ -5844,9 +5844,13 @@ def render_log_csv_to_docs_preview_ui(
                 st.session_state["log_csv_recheck_notice"] = (upload_signature_hash, unconfirmed_count)
                 return True
 
-            recheck_indices = log_csv_recheck_indices(history_entry, tuple(
+            recheck_groups = tuple(
                 tuple(log_csv_history_source_indices(item)) for item in matched_rows
-            ))
+            )
+            recheck_indices = log_csv_recheck_indices(history_entry, recheck_groups)
+            audit_confirmed = not recheck_indices
+            if audit_confirmed:
+                recheck_indices = log_csv_recheck_indices(history_entry, recheck_groups, audit=True)
             notice_signature, unconfirmed_count = st.session_state.get("log_csv_recheck_notice", ("", 0))
             if notice_signature == upload_signature_hash and unconfirmed_count:
                 st.warning(f"재확인 응답 없음 {unconfirmed_count:,}건 · 이전에 확인된 저장 기록은 유지했습니다.")
@@ -5856,7 +5860,7 @@ def render_log_csv_to_docs_preview_ui(
                 verify=verify_completed_csv_record, persist=persist_completed_csv_recheck,
                 rerun=rerun_log_csv_workspace,
                 document_key=lambda index: str((matched_rows[index].get("docs_matches") or [{}])[0].get("doc_id") or index),
-            ))
+            ), audit=audit_confirmed)
         if (
             history_completed
             and not history_processing_blocked

@@ -51,10 +51,11 @@ class LogCsvRecheckProgress:
 
 def log_csv_recheck_indices(
     entry: LogCsvHistoryEntry, source_groups: tuple[tuple[int, ...], ...],
+    *, audit: bool = False,
 ) -> tuple[int, ...]:
     unresolved = tuple(index for index, group in enumerate(source_groups)
         if any(entry["outcomes"][source] in {"failure", "review"} for source in group))
-    if unresolved:
+    if unresolved or not audit:
         return unresolved
     return tuple(index for index, group in enumerate(source_groups)
         if any(entry["outcomes"][source] in {"success", "duplicate"} for source in group))
@@ -105,12 +106,14 @@ def collect_log_csv_storage_checks(
             submit_available()
     finally:
         for future in futures:
-            future.cancel()
+            if future.cancel():
+                remaining.append(futures[future][0])
         # In-flight HTTP reads may finish, but only this UI thread can persist checks.
         executor.shutdown(wait=False, cancel_futures=True)
+    not_started = set(remaining)
     return [results.get(index) or LogCsvStorageCheck(
         index, "review", "확인 대기 시간이 지나 저장 여부를 확정하지 못했습니다. 자동 재전송하지 않습니다.",
-    ) for index in indices]
+    ) for index in indices if index not in not_started]
 
 
 def classify_log_csv_storage_check(
@@ -140,12 +143,17 @@ def verify_log_csv_storage_candidates(
 
 
 def render_completed_log_csv_recheck(
-    entry: LogCsvHistoryEntry, actions: LogCsvRecheckActions,
+    entry: LogCsvHistoryEntry, actions: LogCsvRecheckActions, *, audit: bool = False,
 ) -> None:
-    st.caption(f"재확인 대상 {len(actions.indices)}건")
+    st.caption("확인 필요 0건" if audit else f"재확인 대상 {len(actions.indices)}건")
+    if not actions.indices:
+        return
+    deferred_key = f"log_csv_recheck_deferred_{entry['csv_hash']}"
+    if deferred := st.session_state.get(deferred_key, 0):
+        st.info(f"직전 조회에서 시간 내 시작하지 못한 {deferred}건은 기존 상태를 유지했습니다.")
     button_slot = st.empty()
     if not button_slot.button(
-        "Docs 저장 다시 확인", icon=":material/refresh:",
+        "완료 기록 직접 재조회" if audit else "Docs 저장 다시 확인", icon=":material/refresh:",
         disabled=not actions.enabled or not actions.indices,
         key=f"log_csv_completed_recheck_{entry['csv_hash']}",
     ):
@@ -160,7 +168,8 @@ def render_completed_log_csv_recheck(
 
     with st.spinner("Docs 저장 확인 중"):
         checks = collect_log_csv_storage_checks(actions, show_progress)
-        if not actions.persist(checks):
+        if checks and not actions.persist(checks):
             st.error("재확인 결과를 저장하지 못했습니다. 기존 기록은 유지됩니다.")
             return
+    st.session_state[deferred_key] = len(set(actions.indices)) - len(checks)
     actions.rerun()
